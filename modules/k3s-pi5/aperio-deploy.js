@@ -373,6 +373,81 @@ NodePort (external):     30808  (host → cluster)</code></pre>
   },
 
   // ═══════════════════════════════════════════════════════════════════════════
+  // SECTION 2b: PUBLIC HOST — aperio.live
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  {
+    type: 'prose',
+    title: 'Public Host — https://aperio.live',
+    content: "\n      <p>\n        <strong>aperio.live</strong> is the public name for Aperio. The path is\n        <code>Cloudflare → tunnel 3i-atlas → Traefik :80 → aperio:31337</code>.\n        It is a second Cloudflare zone in the same account as\n        <code>baiganio.io</code>, so it uses the same tunnel.\n      </p>\n      <p>\n        Aperio signs users in itself (<code>APERIO_REQUIRE_AUTH=on</code>,\n        identity from <code>auth.baiganio.io</code>). Do not put oauth2-proxy or a\n        Traefik ForwardAuth middleware in front of it.\n      </p>\n    ",
+  },
+
+  {
+    type: 'commands',
+    section: "aperio-public-host",
+    sectionTitle: "Aperio · Public Host (aperio.live)",
+    items: [
+      {
+        id: 723,
+        commandTitle: "Tunnel: add aperio.live above the catch-all",
+        command: "nano ~/.cloudflared/config.yml",
+        searchTerms: "aperio.live cloudflared config ingress hostname tunnel zone second domain catch-all",
+        description: "&lt;code&gt;aperio.live&lt;/code&gt; is a <b>second Cloudflare zone</b> in the same account as <code>baiganio.io</code>. The same tunnel (<code>3i-atlas</code>) serves both. Add one hostname line that sends the domain to Traefik on port 80. It must sit <b>above</b> the <code>http_status:404</code> catch-all, or it never matches.",
+        parts: [
+          { text: "- hostname: aperio.live", explanation: "the public name; Cloudflare sends requests for it down the tunnel to the Pi" },
+          { text: "service: http://localhost:80", explanation: "Traefik listens on port 80 on the Pi; the IngressRoute decides which Service gets the request" },
+          { text: "- service: http_status:404", explanation: "the catch-all; keep it as the LAST entry" },
+        ],
+        example: "# ~/.cloudflared/config.yml  (excerpt)\ningress:\n  - hostname: baiganio.io\n    service: http://localhost:80\n  - hostname: api.baiganio.io\n    service: http://localhost:80\n  - hostname: aperio.live          # NEW — Aperio, second zone\n    service: http://localhost:80\n  # ── Catch-all (always last) ──\n  - service: http_status:404\n\n# Check the file, then restart:\ncloudflared tunnel ingress validate\nsudo systemctl restart cloudflared\n# OK",
+        why: "A second zone changes nothing about how the tunnel works: one tunnel, many hostnames. The config line only routes traffic that has already reached the Pi. DNS (next card) is what makes it arrive. If the line sits below the catch-all, cloudflared stops at the 404 rule and the new host returns 404.",
+      },
+      {
+        id: 724,
+        commandTitle: "DNS: route aperio.live to the tunnel",
+        command: "cloudflared tunnel route dns 3i-atlas aperio.live",
+        searchTerms: "cloudflared route dns aperio.live cname 1016 dig tunnel zone",
+        description: "Creates the proxied CNAME that points <code>aperio.live</code> at the tunnel. Without it, the request never leaves Cloudflare's edge and you see error 1016. Run it once. The zone must already exist in the same Cloudflare account.",
+        parts: [
+          { text: "cloudflared tunnel route dns", explanation: "creates a proxied CNAME record in Cloudflare DNS" },
+          { text: "3i-atlas", explanation: "the tunnel name (not the UUID)" },
+          { text: "aperio.live", explanation: "the exact hostname to route" },
+        ],
+        example: "cloudflared tunnel route dns 3i-atlas aperio.live\n# INF Added CNAME aperio.live which will route to this tunnel tunnelID=c8a4afad-...\n\n# Verify it resolves through Cloudflare (proxied IPs, not your home IP):\ndig +short aperio.live\n# 104.21.x.x\n# 172.67.x.x",
+        why: "config.yml routes, DNS delivers. They are two separate steps, and each host needs both. If a stale CNAME already exists for the name, the command refuses to overwrite it: delete the old record in the Cloudflare dashboard (DNS → Records), then run it again.",
+      },
+      {
+        id: 725,
+        commandTitle: "Aperio's own login, and the aperio.live host",
+        command: "kubectl -n aperio patch configmap aperio-config --type merge -p '{\"data\":{\"APERIO_REQUIRE_AUTH\":\"on\"}}'",
+        searchTerms: "APERIO_REQUIRE_AUTH login auth keycloak aperio.live ingressroute host oauth2-proxy forwardauth",
+        description: "Turns on Aperio's <b>own</b> login and lets the IngressRoute answer to <code>aperio.live</code> as well as <code>aperio.local</code>. Aperio signs users in itself (through <code>auth.baiganio.io</code>). There is <b>no oauth2-proxy</b> and <b>no Traefik ForwardAuth middleware</b> in front of it — do not add them.",
+        parts: [
+          { text: "APERIO_REQUIRE_AUTH", explanation: "\"on\" makes Aperio demand a login on every request" },
+          { text: "patch configmap aperio-config", explanation: "edits the ConfigMap from the \"Create the ConfigMap\" card" },
+          { text: "Host(`aperio.local`) || Host(`aperio.live`)", explanation: "one route, two names; the old LAN name keeps working" },
+          { text: "rollout restart", explanation: "pods read ConfigMap values only at start" },
+        ],
+        example: "kubectl -n aperio patch configmap aperio-config --type merge \\\n  -p '{\"data\":{\"APERIO_REQUIRE_AUTH\":\"on\"}}'\n\n# In ~/aperio-k3s/ingress.yaml change the match line to:\n#   match: Host(`aperio.local`) || Host(`aperio.live`)\nkubectl apply -f ~/aperio-k3s/ingress.yaml\n\nkubectl -n aperio rollout restart deploy/aperio\nkubectl -n aperio rollout status deploy/aperio\n# deployment \"aperio\" successfully rolled out",
+        why: "Putting a second login layer in front of an app that already has one gives two sign-ins and broken redirects. Aperio's login is the single gate. The data lives in the app, so the app must check who is asking.",
+      },
+      {
+        id: 726,
+        commandTitle: "Check it from outside",
+        command: "curl -I https://aperio.live",
+        searchTerms: "curl 302 auth.baiganio.io 1016 404 dig verify aperio.live",
+        description: "Two checks prove the whole chain: DNS, tunnel, Traefik, Aperio login. Run them from your laptop, <b>not</b> from the Pi.",
+        parts: [
+          { text: "dig +short aperio.live", explanation: "must print Cloudflare addresses; empty means the DNS step is missing" },
+          { text: "curl -I", explanation: "HEAD request: shows only the status line and headers" },
+          { text: "302 + location: https://auth.baiganio.io/…", explanation: "correct: Aperio sent you to sign in" },
+        ],
+        example: "dig +short aperio.live\n# 104.21.x.x\n\ncurl -I https://aperio.live\n# HTTP/2 302\n# location: https://auth.baiganio.io/realms/baiganio/protocol/openid-connect/auth?...\n\n# Wrong answers and what they mean:\n#   error 1016  → the CNAME is missing (card: DNS)\n#   HTTP 404    → the config.yml line is missing or below the catch-all\n#   HTTP 200    → login is OFF: APERIO_REQUIRE_AUTH is not \"on\"\n#   HTTP 502/503→ the aperio pod is down (it may be scaled to 0)",
+        why: "A 302 to auth.baiganio.io is the only good answer. A 200 means anyone on the internet can read the memory layer, so treat it as an incident, not a success.",
+      },
+    ],
+  },
+
+  // ═══════════════════════════════════════════════════════════════════════════
   // SECTION 3: VERIFY & TROUBLESHOOT
   // ═══════════════════════════════════════════════════════════════════════════
 
